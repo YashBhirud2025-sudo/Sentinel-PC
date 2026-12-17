@@ -23,6 +23,9 @@ dev = [
     "ruff==0.17.7",
     "mypy==2.5.0",
 ]
+packaging = [
+    "pyinstaller==6.22.3",
+]
 
 [project.gui-scripts]
 sentinel-pc = "sentinel_pc.main:main"

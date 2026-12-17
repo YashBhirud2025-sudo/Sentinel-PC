@@ -79,6 +79,20 @@ disk capacity, disk I/O, network rates, and top processes):
 
 ---
 
+## Building the Windows `.exe`
+
+Install the pinned packaging dependencies and run the build script:
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install -r requirements-packaging.lock
+.\scripts\build_windows.ps1
+```
+
+This creates a standalone executable at `dist\SentinelPC.exe` and its SHA-256
+checksum at `dist\SentinelPC.exe.sha256`.
+
+---
+
 ## Development Checks
 
 ```powershell
