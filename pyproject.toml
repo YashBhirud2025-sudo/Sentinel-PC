@@ -1,0 +1,70 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "sentinel-pc"
+version = "0.1.0"
+description = "Local-first, read-only Windows desktop system monitor and diagnostic assistant"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.12"
+dependencies = [
+    "PySide6==6.12.1",
+    "psutil==7.2.2",
+    "pyqtgraph==0.14.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest==9.2.0",
+    "pytest-qt==4.5.0",
+    "ruff==0.17.7",
+    "mypy==2.5.0",
+]
+
+[project.gui-scripts]
+sentinel-pc = "sentinel_pc.main:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = [
+    "E",
+    "F",
+    "I",
+    "N",
+    "W",
+    "UP",
+    "B",
+    "SIM",
+    "RUF",
+]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+qt_api = "pyside6"
+addopts = "-ra"
+markers = [
+    "ui: PySide6 / pytest-qt user interface tests",
+    "performance: Overhead, process churn, and bounded memory tests",
+]
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+warn_unused_configs = true
+mypy_path = "src"
+packages = ["sentinel_pc"]
+
+[[tool.mypy.overrides]]
+module = ["pyqtgraph", "psutil"]
+ignore_missing_imports = true
