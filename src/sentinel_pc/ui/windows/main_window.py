@@ -1,4 +1,4 @@
-"""Main PySide6 window for Sentinel PC Release 1 MVP."""
+"""Main PySide6 window for Sentinel PC — simple, plain-language dashboard."""
 
 from __future__ import annotations
 
@@ -6,7 +6,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import override
 
-from PySide6.QtCore import Slot
+from PySide6.QtCore import Qt, Slot
 from PySide6.QtGui import QCloseEvent
 from PySide6.QtWidgets import (
     QCheckBox,
@@ -18,12 +18,13 @@ from PySide6.QtWidgets import (
     QMainWindow,
     QPushButton,
     QScrollArea,
+    QSizePolicy,
     QTabWidget,
     QVBoxLayout,
     QWidget,
 )
 
-from sentinel_pc import APP_NAME, APP_TAGLINE, __version__
+from sentinel_pc import APP_NAME, __version__
 from sentinel_pc.config.defaults import (
     LOW_OVERHEAD_OVERVIEW_INTERVAL_MS,
     LOW_OVERHEAD_PROCESS_INTERVAL_MS,
@@ -43,7 +44,7 @@ from sentinel_pc.models.metrics import (
 )
 from sentinel_pc.services.collection_service import CollectionService
 from sentinel_pc.ui.viewmodels.dashboard_vm import DashboardViewModel
-from sentinel_pc.ui.widgets.disk_volumes_widget import DiskVolumesWidget
+from sentinel_pc.ui.widgets.disk_volumes_widget import DiskVolumesWidget, _drive_display_name
 from sentinel_pc.ui.widgets.live_chart import LiveChartWidget
 from sentinel_pc.ui.widgets.metric_card import MetricCard
 from sentinel_pc.ui.widgets.process_table import ProcessTableWidget
@@ -55,8 +56,11 @@ QMainWindow, QWidget#RootContainer, QScrollArea, QWidget#ScrollContent {
     font-family: "Segoe UI", Arial, sans-serif;
     font-size: 13px;
 }
+QScrollArea {
+    border: none;
+}
 QFrame#HeaderBar, QFrame#MetricCard, QFrame#LiveChartCard,
-QFrame#DiskVolumesCard, QFrame#AboutCard {
+QFrame#DiskVolumesCard, QFrame#InfoCard, QFrame#SettingsCard, QFrame#HealthCard {
     background-color: #1E293B;
     border: 1px solid #334155;
     border-radius: 10px;
@@ -85,9 +89,21 @@ QLabel#CardTitle, QLabel#ChartTitle, QLabel#SectionTitle {
     font-weight: 600;
     color: #E2E8F0;
 }
-QLabel#CardSubtitle, QLabel#ChartState, QLabel#ProcessSummaryLabel {
+QLabel#CardTitle {
+    font-size: 13px;
+}
+QLabel#ChartTitle {
+    font-size: 13px;
+}
+QLabel#CardSubtitle, QLabel#ChartState, QLabel#ProcessSummaryLabel, QLabel#ChartHint,
+QLabel#ProcessHelperLabel, QLabel#HealthDetail {
     font-size: 12px;
     color: #94A3B8;
+}
+QLabel#HealthTitle {
+    font-size: 16px;
+    font-weight: 700;
+    color: #F8FAFC;
 }
 QLabel#CardSource {
     font-size: 11px;
@@ -103,7 +119,7 @@ QPushButton {
     color: #F8FAFC;
     border: 1px solid #475569;
     border-radius: 6px;
-    padding: 6px 12px;
+    padding: 6px 14px;
     font-weight: 600;
 }
 QPushButton:hover {
@@ -118,6 +134,14 @@ QComboBox, QLineEdit {
     border: 1px solid #475569;
     border-radius: 6px;
     padding: 5px 10px;
+}
+QComboBox:disabled {
+    color: #64748B;
+    border-color: #334155;
+}
+QCheckBox {
+    color: #E2E8F0;
+    spacing: 8px;
 }
 QTabWidget::pane {
     border: 1px solid #334155;
@@ -174,6 +198,13 @@ QStatusBar {
 }
 """
 
+_HEALTH_TONES = {
+    "good": ("#0B3B33", "#10B981", "#34D399"),
+    "warn": ("#3B2A0A", "#F59E0B", "#FBBF24"),
+    "bad": ("#3B0D0D", "#EF4444", "#F87171"),
+    "neutral": ("#1E293B", "#334155", "#94A3B8"),
+}
+
 
 def _combine_pair_status(first: MetricSample, second: MetricSample) -> MetricStatus:
     if first.status == MetricStatus.VALID and second.status == MetricStatus.VALID:
@@ -190,8 +221,33 @@ def _format_interval_label(interval_ms: int) -> str:
     return f"{interval_ms / 1000:.1f} s"
 
 
+def _plain_unavailable_text(status: MetricStatus, what: str, starting: str) -> str:
+    if status == MetricStatus.PERMISSION_DENIED:
+        return f"Windows did not allow access to {what}."
+    if status == MetricStatus.ERROR:
+        return f"Something went wrong while reading {what}."
+    return starting
+
+
+def _usage_badge(
+    value: float | None,
+    *,
+    high_label: str,
+    medium_label: str,
+    high_threshold: float = 85.0,
+    medium_threshold: float = 75.0,
+) -> tuple[str | None, str | None]:
+    if value is None:
+        return None, None
+    if value >= high_threshold:
+        return high_label, "bad"
+    if value >= medium_threshold:
+        return medium_label, "warn"
+    return "Normal", "ok"
+
+
 class MainWindow(QMainWindow):
-    """Sentinel PC MVP desktop dashboard window."""
+    """Sentinel PC desktop dashboard window with a simple, friendly layout."""
 
     def __init__(
         self,
@@ -204,7 +260,7 @@ class MainWindow(QMainWindow):
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
-        self.setWindowTitle(f"{APP_NAME} — {APP_TAGLINE}")
+        self.setWindowTitle(f"{APP_NAME} — Your PC at a Glance")
         self.resize(settings.window_width, settings.window_height)
         self.setMinimumSize(900, 640)
         self.setStyleSheet(_APP_STYLESHEET)
@@ -215,6 +271,7 @@ class MainWindow(QMainWindow):
         self._save_fn = save_fn
         self._persist_settings = persist_settings
         self._paused = False
+        self._last_update_text: str | None = None
         self._viewmodel = DashboardViewModel(max_points=settings.chart_history_points)
 
         self._saved_overview_ms = settings.overview_interval_ms
@@ -226,7 +283,7 @@ class MainWindow(QMainWindow):
 
         main_layout = QVBoxLayout(root)
         main_layout.setContentsMargins(14, 14, 14, 10)
-        main_layout.setSpacing(12)
+        main_layout.setSpacing(10)
 
         main_layout.addWidget(self._build_header_bar())
         self._warning_banner = self._build_warning_banner()
@@ -236,13 +293,13 @@ class MainWindow(QMainWindow):
 
         self.tabs = QTabWidget()
         self.tabs.setObjectName("MainTabs")
-        self.tabs.addTab(self._build_overview_tab(), "Overview")
-        self.tabs.addTab(self._build_processes_tab(), "Processes")
-        self.tabs.addTab(self._build_about_tab(), "About && Limitations")
+        self.tabs.addTab(self._build_overview_tab(), "Dashboard")
+        self.tabs.addTab(self._build_processes_tab(), "Running Programs")
+        self.tabs.addTab(self._build_settings_tab(), "Settings && Help")
         main_layout.addWidget(self.tabs, stretch=1)
 
-        self._status_left = QLabel("Initializing collector...")
-        self._status_right = QLabel("Read-Only • Local-First (No Telemetry)")
+        self._status_left = QLabel("Starting up...")
+        self._status_right = QLabel("Private & read-only — nothing leaves your PC")
         self.statusBar().addWidget(self._status_left, stretch=1)
         self.statusBar().addPermanentWidget(self._status_right)
 
@@ -253,14 +310,14 @@ class MainWindow(QMainWindow):
         bar = QFrame()
         bar.setObjectName("HeaderBar")
         layout = QHBoxLayout(bar)
-        layout.setContentsMargins(16, 12, 16, 12)
-        layout.setSpacing(12)
+        layout.setContentsMargins(16, 10, 16, 10)
+        layout.setSpacing(10)
 
         title_col = QVBoxLayout()
-        title_col.setSpacing(2)
+        title_col.setSpacing(1)
         title = QLabel(APP_NAME)
         title.setObjectName("AppTitle")
-        tagline = QLabel(f"{APP_TAGLINE}  •  Read-Only Monitor (Standard User)")
+        tagline = QLabel("A simple, safe view of your PC's health")
         tagline.setObjectName("AppTagline")
         title_col.addWidget(title)
         title_col.addWidget(tagline)
@@ -279,24 +336,6 @@ class MainWindow(QMainWindow):
         self.refresh_button = QPushButton("Refresh Now")
         self.refresh_button.setObjectName("RefreshButton")
         layout.addWidget(self.refresh_button)
-
-        layout.addWidget(QLabel("Overview:"))
-        self.overview_combo = QComboBox()
-        self.overview_combo.setObjectName("OverviewIntervalCombo")
-        for ms in OVERVIEW_INTERVAL_CHOICES_MS:
-            self.overview_combo.addItem(_format_interval_label(ms), ms)
-        layout.addWidget(self.overview_combo)
-
-        layout.addWidget(QLabel("Processes:"))
-        self.process_combo = QComboBox()
-        self.process_combo.setObjectName("ProcessIntervalCombo")
-        for ms in PROCESS_INTERVAL_CHOICES_MS:
-            self.process_combo.addItem(_format_interval_label(ms), ms)
-        layout.addWidget(self.process_combo)
-
-        self.low_overhead_checkbox = QCheckBox("Low-Overhead Mode")
-        self.low_overhead_checkbox.setObjectName("LowOverheadCheckbox")
-        layout.addWidget(self.low_overhead_checkbox)
 
         return bar
 
@@ -318,49 +357,111 @@ class MainWindow(QMainWindow):
         banner.hide()
         return banner
 
+    def _build_health_card(self) -> QFrame:
+        card = QFrame()
+        card.setObjectName("HealthCard")
+        card.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        layout = QHBoxLayout(card)
+        layout.setContentsMargins(16, 12, 16, 12)
+        layout.setSpacing(12)
+
+        self.health_dot = QLabel("●")
+        self.health_dot.setObjectName("HealthDot")
+        self.health_dot.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignHCenter)
+        self.health_dot.setStyleSheet("color: #94A3B8; font-size: 20px; font-weight: 700;")
+
+        text_col = QVBoxLayout()
+        text_col.setSpacing(2)
+        self.health_title_label = QLabel("Checking your PC...")
+        self.health_title_label.setObjectName("HealthTitle")
+        self.health_detail_label = QLabel("Gathering the first readings. This only takes a moment.")
+        self.health_detail_label.setObjectName("HealthDetail")
+        self.health_detail_label.setWordWrap(True)
+        text_col.addWidget(self.health_title_label)
+        text_col.addWidget(self.health_detail_label)
+
+        layout.addWidget(self.health_dot, alignment=Qt.AlignmentFlag.AlignTop)
+        layout.addLayout(text_col, stretch=1)
+        self.health_card = card
+        self._set_health_state(
+            "Checking your PC...",
+            "Gathering the first readings. This only takes a moment.",
+            "neutral",
+        )
+        return card
+
+    def _set_health_state(self, title: str, detail: str, tone: str) -> None:
+        bg, border, dot = _HEALTH_TONES.get(tone, _HEALTH_TONES["neutral"])
+        self.health_card.setStyleSheet(
+            f"QFrame#HealthCard {{ background-color: {bg}; border: 1px solid {border}; "
+            "border-radius: 10px; }"
+        )
+        self.health_dot.setStyleSheet(f"color: {dot}; font-size: 20px; font-weight: 700;")
+        self.health_title_label.setText(title)
+        self.health_detail_label.setText(detail)
+
     def _build_overview_tab(self) -> QWidget:
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
 
         content = QWidget()
         content.setObjectName("ScrollContent")
         layout = QVBoxLayout(content)
-        layout.setContentsMargins(4, 4, 4, 8)
+        layout.setContentsMargins(4, 4, 8, 8)
         layout.setSpacing(12)
 
+        layout.addWidget(self._build_health_card())
+
         cards_grid = QGridLayout()
-        cards_grid.setSpacing(12)
+        cards_grid.setHorizontalSpacing(12)
+        cards_grid.setVerticalSpacing(12)
 
-        self.cpu_card = MetricCard("CPU Utilization", "#38BDF8")
-        self.memory_card = MetricCard("Physical Memory (RAM)", "#34D399")
-        self.disk_io_card = MetricCard("Disk I/O Throughput", "#FBBF24")
-        self.network_card = MetricCard("Network Throughput", "#A78BFA")
+        self.cpu_card = MetricCard("Processor (CPU)", "#38BDF8")
+        self.memory_card = MetricCard("Memory (RAM)", "#34D399")
+        self.disk_io_card = MetricCard("Disk Activity", "#FBBF24", value_font_size=16)
+        self.network_card = MetricCard("Network", "#A78BFA", value_font_size=16)
 
-        cards_grid.addWidget(self.cpu_card, 0, 0)
-        cards_grid.addWidget(self.memory_card, 0, 1)
-        cards_grid.addWidget(self.disk_io_card, 0, 2)
-        cards_grid.addWidget(self.network_card, 0, 3)
+        cards = (self.cpu_card, self.memory_card, self.disk_io_card, self.network_card)
+        for column, card in enumerate(cards):
+            cards_grid.addWidget(card, 0, column)
+            cards_grid.setColumnStretch(column, 1)
         layout.addLayout(cards_grid)
+
+        activity_header = QVBoxLayout()
+        activity_header.setSpacing(2)
+        activity_title = QLabel("Activity over time")
+        activity_title.setObjectName("SectionTitle")
+        activity_subtitle = QLabel("A live picture of how your PC is performing.")
+        activity_subtitle.setObjectName("CardSubtitle")
+        activity_header.addWidget(activity_title)
+        activity_header.addWidget(activity_subtitle)
+        layout.addLayout(activity_header)
 
         charts_grid = QGridLayout()
         charts_grid.setSpacing(12)
+        charts_grid.setColumnStretch(0, 1)
+        charts_grid.setColumnStretch(1, 1)
 
         self.cpu_mem_chart = LiveChartWidget(
-            title="CPU & Memory Utilization",
+            title="Processor & Memory Use",
             y_unit="%",
-            series_specs=[("CPU %", "#38BDF8"), ("Memory %", "#34D399")],
+            series_specs=[("Processor", "#38BDF8"), ("Memory", "#34D399")],
             y_range=(0.0, 100.0),
+            hint="Higher means your PC is working harder. Below 70% is usually comfortable.",
         )
         self.disk_chart = LiveChartWidget(
-            title="Disk Read & Write Throughput",
+            title="Disk Activity",
             y_unit="KiB/s",
-            series_specs=[("Read KiB/s", "#FBBF24"), ("Write KiB/s", "#FB923C")],
+            series_specs=[("Reading", "#FBBF24"), ("Writing", "#FB923C")],
+            hint="How fast data is being read from and written to your drives.",
         )
         self.network_chart = LiveChartWidget(
-            title="Network Upload & Download Throughput",
+            title="Internet Activity",
             y_unit="KiB/s",
-            series_specs=[("Upload KiB/s", "#A78BFA"), ("Download KiB/s", "#2DD4BF")],
+            series_specs=[("Upload", "#A78BFA"), ("Download", "#2DD4BF")],
+            hint="How fast data is going out (upload) and coming in (download).",
         )
 
         charts_grid.addWidget(self.cpu_mem_chart, 0, 0, 1, 2)
@@ -379,46 +480,135 @@ class MainWindow(QMainWindow):
         self.process_table = ProcessTableWidget(show_idle_default=self._settings.show_idle_process)
         return self.process_table
 
-    def _build_about_tab(self) -> QWidget:
+    def _make_info_card(self) -> tuple[QFrame, QVBoxLayout]:
+        card = QFrame()
+        card.setObjectName("InfoCard")
+        card_layout = QVBoxLayout(card)
+        card_layout.setContentsMargins(20, 16, 20, 16)
+        card_layout.setSpacing(8)
+        return card, card_layout
+
+    def _build_settings_tab(self) -> QWidget:
         container = QWidget()
         layout = QVBoxLayout(container)
         layout.setContentsMargins(4, 4, 4, 4)
+        layout.setSpacing(12)
 
-        card = QFrame()
-        card.setObjectName("AboutCard")
-        card_layout = QVBoxLayout(card)
-        card_layout.setContentsMargins(20, 18, 20, 18)
-        card_layout.setSpacing(10)
+        # Update speed card (technical controls tucked away from the main dashboard).
+        speed_card = QFrame()
+        speed_card.setObjectName("SettingsCard")
+        speed_layout = QVBoxLayout(speed_card)
+        speed_layout.setContentsMargins(20, 16, 20, 16)
+        speed_layout.setSpacing(10)
 
-        heading = QLabel(f"{APP_NAME} v{__version__} (Release 1 MVP)")
-        heading.setObjectName("SectionTitle")
-
-        body = QLabel(
-            "Sentinel PC is a local-first, read-only Windows system monitor.\n\n"
-            "Design guarantees in this release:\n"
-            "• Runs with standard (non-administrator) user privileges.\n"
-            "• Does not terminate processes, edit services, alter startup items, or tweaks.\n"
-            "• Does not collect command lines, environment variables, browser data, or files.\n"
-            "• Initiates zero outbound network connections or telemetry.\n"
-            "• Never substitutes 0 for unavailable, warming-up, or permission-denied sensors.\n\n"
-            "Known MVP scope boundaries:\n"
-            "• SQLite history, diagnostic rule explanations, and GPU/temperature hardware adapters "
-            "are planned for later verified releases.\n"
-            "• Protected Windows kernel processes may appear as <Protected / Unknown> or under "
-            "Restricted processes without elevating permissions."
+        speed_heading = QLabel("Update speed")
+        speed_heading.setObjectName("SectionTitle")
+        speed_desc = QLabel(
+            "Choose how often Sentinel PC checks your PC. Slower updates use less battery and "
+            "processor power."
         )
-        body.setWordWrap(True)
-        body.setStyleSheet("color: #CBD5E1; line-height: 1.45;")
+        speed_desc.setObjectName("CardSubtitle")
+        speed_desc.setWordWrap(True)
+        speed_layout.addWidget(speed_heading)
+        speed_layout.addWidget(speed_desc)
 
-        self.about_overhead_label = QLabel("Self-overhead: awaiting measurement...")
+        overview_row = QHBoxLayout()
+        overview_row.setSpacing(10)
+        overview_label = QLabel("Dashboard refresh rate")
+        self.overview_combo = QComboBox()
+        self.overview_combo.setObjectName("OverviewIntervalCombo")
+        self.overview_combo.setMinimumWidth(110)
+        for ms in OVERVIEW_INTERVAL_CHOICES_MS:
+            self.overview_combo.addItem(_format_interval_label(ms), ms)
+        overview_row.addWidget(overview_label)
+        overview_row.addStretch(1)
+        overview_row.addWidget(self.overview_combo)
+        speed_layout.addLayout(overview_row)
+
+        process_row = QHBoxLayout()
+        process_row.setSpacing(10)
+        process_label = QLabel("Program list refresh rate")
+        self.process_combo = QComboBox()
+        self.process_combo.setObjectName("ProcessIntervalCombo")
+        self.process_combo.setMinimumWidth(110)
+        for ms in PROCESS_INTERVAL_CHOICES_MS:
+            self.process_combo.addItem(_format_interval_label(ms), ms)
+        process_row.addWidget(process_label)
+        process_row.addStretch(1)
+        process_row.addWidget(self.process_combo)
+        speed_layout.addLayout(process_row)
+
+        self.low_overhead_checkbox = QCheckBox(
+            "Low-Overhead Mode — update less often and use less power"
+        )
+        self.low_overhead_checkbox.setObjectName("LowOverheadCheckbox")
+        speed_layout.addWidget(self.low_overhead_checkbox)
+
+        self.low_overhead_hint = QLabel(
+            "When Low-Overhead Mode is on, both refresh rates switch to slower, power-saving "
+            "values automatically."
+        )
+        self.low_overhead_hint.setObjectName("CardSubtitle")
+        self.low_overhead_hint.setWordWrap(True)
+        speed_layout.addWidget(self.low_overhead_hint)
+
+        self.show_idle_setting_checkbox = QCheckBox(
+            "Show the hidden Windows 'System Idle' entry in Running Programs (advanced)"
+        )
+        self.show_idle_setting_checkbox.setObjectName("ShowIdleSettingCheckbox")
+        self.show_idle_setting_checkbox.setChecked(
+            self.process_table.show_idle_checkbox.isChecked()
+        )
+        speed_layout.addWidget(self.show_idle_setting_checkbox)
+        layout.addWidget(speed_card)
+
+        # Help card.
+        help_card, help_layout = self._make_info_card()
+        help_heading = QLabel("How to read this app")
+        help_heading.setObjectName("SectionTitle")
+        help_body = QLabel(
+            "• A percentage shows how much of that part of your PC is being used right now.\n"
+            "• A green 'Normal' badge means the reading is in a healthy range. 'Busy' or "
+            "'Very busy' means your PC is working harder than usual.\n"
+            "• 'Starting', 'Access needed', or 'Problem' means that reading is not available "
+            "right now. Sentinel PC never makes up a number.\n"
+            "• If your PC feels slow, close programs you are not using and check the Running "
+            "Programs tab to see what is using the most processor or memory."
+        )
+        help_body.setObjectName("CardSubtitle")
+        help_body.setWordWrap(True)
+        help_body.setStyleSheet("color: #CBD5E1; line-height: 1.45;")
+        help_layout.addWidget(help_heading)
+        help_layout.addWidget(help_body)
+        layout.addWidget(help_card)
+
+        # Privacy & safety card (simplified About).
+        info_card, info_layout = self._make_info_card()
+        info_heading = QLabel(f"Privacy & safety  ·  Sentinel PC v{__version__}")
+        info_heading.setObjectName("SectionTitle")
+        info_body = QLabel(
+            "• Sentinel PC only watches your PC. It never closes programs, changes settings, "
+            "or deletes files.\n"
+            "• It works completely offline and never sends information anywhere.\n"
+            "• It does not read your files, passwords, messages, or browsing history.\n"
+            "• It runs as a normal user, so it does not need administrator permission.\n"
+            "• Some protected system programs may be hidden by Windows; Sentinel PC leaves "
+            "them out instead of guessing."
+        )
+        info_body.setObjectName("CardSubtitle")
+        info_body.setWordWrap(True)
+        info_body.setStyleSheet("color: #CBD5E1; line-height: 1.45;")
+
+        self.about_overhead_label = QLabel(
+            "Sentinel PC's own resource use will appear here shortly."
+        )
         self.about_overhead_label.setObjectName("CardSubtitle")
+        self.about_overhead_label.setWordWrap(True)
 
-        card_layout.addWidget(heading)
-        card_layout.addWidget(body)
-        card_layout.addWidget(self.about_overhead_label)
-        card_layout.addStretch(1)
-
-        layout.addWidget(card)
+        info_layout.addWidget(info_heading)
+        info_layout.addWidget(info_body)
+        info_layout.addWidget(self.about_overhead_label)
+        layout.addWidget(info_card)
         layout.addStretch(1)
         return container
 
@@ -429,6 +619,12 @@ class MainWindow(QMainWindow):
         self.process_combo.currentIndexChanged.connect(self._on_interval_changed)
         self.low_overhead_checkbox.toggled.connect(self._on_low_overhead_toggled)
         self.process_table.show_idle_checkbox.toggled.connect(self._on_show_idle_toggled)
+        self.process_table.show_idle_checkbox.toggled.connect(
+            self.show_idle_setting_checkbox.setChecked
+        )
+        self.show_idle_setting_checkbox.toggled.connect(
+            self.process_table.show_idle_checkbox.setChecked
+        )
 
         self._service.overview_ready.connect(self.on_overview_snapshot)
         self._service.processes_ready.connect(self.on_process_snapshot)
@@ -470,16 +666,28 @@ class MainWindow(QMainWindow):
             self.live_badge.setText("Paused")
             self.live_badge.setStyleSheet(
                 "color: #FBBF24; background-color: #451A03; border: 1px solid #F59E0B; "
-                "border-radius: 10px; padding: 3px 10px; font-weight: 700;"
+                "border-radius: 10px; padding: 3px 12px; font-weight: 700;"
             )
             self.pause_button.setText("Resume")
         else:
             self.live_badge.setText("Live")
             self.live_badge.setStyleSheet(
                 "color: #34D399; background-color: #064E3B; border: 1px solid #10B981; "
-                "border-radius: 10px; padding: 3px 10px; font-weight: 700;"
+                "border-radius: 10px; padding: 3px 12px; font-weight: 700;"
             )
             self.pause_button.setText("Pause")
+
+    def _refresh_status_text(self) -> None:
+        if self._paused:
+            if self._last_update_text:
+                self._status_left.setText(f"Paused — last updated {self._last_update_text}")
+            else:
+                self._status_left.setText("Paused")
+            return
+        if self._last_update_text:
+            self._status_left.setText(f"Live — last updated {self._last_update_text}")
+        else:
+            self._status_left.setText("Starting up...")
 
     @Slot()
     def _on_pause_clicked(self) -> None:
@@ -489,8 +697,7 @@ class MainWindow(QMainWindow):
     def _on_paused_state_changed(self, paused: bool) -> None:
         self._paused = paused
         self._update_live_badge(paused)
-        state_word = "Paused" if paused else "Live"
-        self._status_left.setText(f"Status: {state_word}")
+        self._refresh_status_text()
 
     @Slot(int)
     def _on_interval_changed(self, _index: int) -> None:
@@ -557,68 +764,187 @@ class MainWindow(QMainWindow):
         self._update_memory_card(snapshot)
         self._update_disk_io_card(snapshot)
         self._update_network_card(snapshot)
+        self._update_health_summary(snapshot)
 
         self.disk_volumes_widget.update_volumes(snapshot.disk.volumes)
 
         series = self._viewmodel.push_overview(snapshot)
         self.cpu_mem_chart.update_series(
             series.x_indices,
-            {"CPU %": series.cpu_percent, "Memory %": series.memory_percent},
+            {"Processor": series.cpu_percent, "Memory": series.memory_percent},
         )
         self.disk_chart.update_series(
             series.x_indices,
-            {"Read KiB/s": series.disk_read_kib_s, "Write KiB/s": series.disk_write_kib_s},
+            {"Reading": series.disk_read_kib_s, "Writing": series.disk_write_kib_s},
         )
         self.network_chart.update_series(
             series.x_indices,
-            {"Upload KiB/s": series.net_upload_kib_s, "Download KiB/s": series.net_download_kib_s},
+            {"Upload": series.net_upload_kib_s, "Download": series.net_download_kib_s},
         )
 
-        local_time = snapshot.timestamp_utc.astimezone().strftime("%H:%M:%S")
-        state_word = "Paused" if self._paused else "Live"
-        self._status_left.setText(f"Status: {state_word}  •  Last sample: {local_time}")
+        self._last_update_text = snapshot.timestamp_utc.astimezone().strftime("%H:%M:%S")
+        self._refresh_status_text()
+        self._update_self_overhead(snapshot)
 
-        rss_text = format_bytes(snapshot.self_rss_bytes, unavailable_text="N/A")
-        cpu_text = format_percent(snapshot.self_cpu_percent, decimals=2, unavailable_text="warming")
-        overhead_msg = f"Self Overhead: {rss_text} RAM, {cpu_text} CPU"
-        self._status_right.setText(f"{overhead_msg}  •  Local-First (No Telemetry)")
-        self.about_overhead_label.setText(overhead_msg)
+    def _update_self_overhead(self, snapshot: OverviewSnapshot) -> None:
+        if snapshot.self_rss_bytes is None:
+            self.about_overhead_label.setText(
+                "Sentinel PC's own resource use will appear here shortly."
+            )
+            return
+        rss_text = format_bytes(snapshot.self_rss_bytes, unavailable_text="—")
+        message = f"Sentinel PC itself is using about {rss_text} of memory"
+        if snapshot.self_cpu_percent is not None:
+            cpu_text = format_percent(snapshot.self_cpu_percent, decimals=1)
+            message += f" and {cpu_text} of your processor"
+        self.about_overhead_label.setText(message + ".")
+
+    def _update_health_summary(self, snapshot: OverviewSnapshot) -> None:
+        local_time = snapshot.timestamp_utc.astimezone().strftime("%H:%M:%S")
+        cpu_sample = snapshot.cpu.utilization_total
+        mem_sample = snapshot.memory.utilization_percent
+        read_sample = snapshot.disk.read_bytes_per_sec
+        write_sample = snapshot.disk.write_bytes_per_sec
+        up_sample = snapshot.network.upload_bytes_per_sec
+        down_sample = snapshot.network.download_bytes_per_sec
+        statuses = (
+            cpu_sample.status,
+            mem_sample.status,
+            read_sample.status,
+            write_sample.status,
+            up_sample.status,
+            down_sample.status,
+        )
+
+        cpu_val = (
+            float(cpu_sample.value)
+            if cpu_sample.is_valid and cpu_sample.value is not None
+            else None
+        )
+        mem_val = (
+            float(mem_sample.value)
+            if mem_sample.is_valid and mem_sample.value is not None
+            else None
+        )
+
+        if any(status == MetricStatus.ERROR for status in statuses):
+            self._set_health_state(
+                "Something needs attention",
+                "One of the readings ran into a problem. Check the cards below for details.",
+                "bad",
+            )
+            return
+
+        problems: list[str] = []
+        cpu_high = cpu_val is not None and cpu_val >= 85.0
+        mem_high = mem_val is not None and mem_val >= 85.0
+        if cpu_high and cpu_val is not None:
+            problems.append(
+                f"Your processor is very busy right now ({format_percent(cpu_val, decimals=0)})."
+            )
+        if mem_high and mem_val is not None:
+            problems.append(f"Your memory is almost full ({format_percent(mem_val, decimals=0)}).")
+        for vol in snapshot.disk.volumes:
+            if (
+                vol.used_percent.is_valid
+                and vol.used_percent.value is not None
+                and float(vol.used_percent.value) >= 90.0
+            ):
+                drive = _drive_display_name(vol.mountpoint, vol.device)
+                pct_text = format_percent(float(vol.used_percent.value), decimals=0)
+                problems.append(f"{drive} is almost full ({pct_text} used).")
+        if problems:
+            title = (
+                "Your PC is working hard right now"
+                if (cpu_high or mem_high)
+                else ("A drive is almost full")
+            )
+            self._set_health_state(
+                title,
+                " ".join(problems) + " Closing unused programs or freeing up space may help.",
+                "warn",
+            )
+            return
+
+        if any(status != MetricStatus.VALID for status in statuses):
+            if any(status == MetricStatus.PERMISSION_DENIED for status in statuses):
+                self._set_health_state(
+                    "Almost everything looks normal",
+                    "Windows did not allow access to some readings. Everything else is shown "
+                    "normally below.",
+                    "neutral",
+                )
+            else:
+                self._set_health_state(
+                    "Checking your PC...",
+                    "Some readings are still starting up. They will appear in a moment.",
+                    "neutral",
+                )
+            return
+
+        self._set_health_state(
+            "Everything looks normal",
+            f"Your PC is running smoothly. Last checked at {local_time}.",
+            "good",
+        )
 
     def _update_cpu_card(self, snapshot: OverviewSnapshot) -> None:
         cpu = snapshot.cpu
-        freq_text = (
-            format_sample(cpu.frequency_current)
-            if cpu.frequency_current.is_valid
-            else "Freq unavailable"
-        )
-        cores_parts: list[str] = []
-        if cpu.physical_cores.is_valid and cpu.physical_cores.value is not None:
-            cores_parts.append(f"{cpu.physical_cores.value}C")
-        if cpu.logical_cores.is_valid and cpu.logical_cores.value is not None:
-            cores_parts.append(f"{cpu.logical_cores.value}T")
-        cores_text = " / ".join(cores_parts) if cores_parts else "Cores unavailable"
+        sample = cpu.utilization_total
+        value = float(sample.value) if sample.is_valid and sample.value is not None else None
+        badge_text, badge_tone = _usage_badge(value, high_label="Very busy", medium_label="Busy")
+        if sample.is_valid:
+            subtitle = "How busy your processor is right now."
+        else:
+            subtitle = _plain_unavailable_text(
+                sample.status,
+                "processor use",
+                "Processor reading is starting up. It will appear in a moment.",
+            )
         self.cpu_card.set_reading(
-            value_text=format_sample(cpu.utilization_total),
-            subtitle_text=f"{freq_text}  •  {cores_text}",
-            status=cpu.utilization_total.status,
-            source=cpu.utilization_total.source,
-            details=cpu.utilization_total.details,
+            value_text=format_sample(sample),
+            subtitle_text=subtitle,
+            status=sample.status,
+            source=sample.source,
+            badge_text=badge_text,
+            badge_tone=badge_tone,
         )
 
     def _update_memory_card(self, snapshot: OverviewSnapshot) -> None:
         mem = snapshot.memory
-        subtitle = (
-            f"{format_bytes(mem.used.value)} / {format_bytes(mem.total.value)} "
-            f"({format_bytes(mem.available.value)} free)"
-            if mem.utilization_percent.is_valid
-            else "Physical memory counters inaccessible"
+        sample = mem.utilization_percent
+        value = float(sample.value) if sample.is_valid and sample.value is not None else None
+        badge_text, badge_tone = _usage_badge(
+            value, high_label="Almost full", medium_label="Filling up"
         )
+        if sample.is_valid:
+            if (
+                mem.used.is_valid
+                and mem.total.is_valid
+                and mem.available.is_valid
+                and mem.used.value is not None
+                and mem.total.value is not None
+                and mem.available.value is not None
+            ):
+                subtitle = (
+                    f"{format_bytes(mem.used.value)} used of {format_bytes(mem.total.value)}"
+                    f"  ·  {format_bytes(mem.available.value)} free"
+                )
+            else:
+                subtitle = "How much of your memory is in use right now."
+        else:
+            subtitle = _plain_unavailable_text(
+                sample.status,
+                "memory use",
+                "Memory reading is starting up. It will appear in a moment.",
+            )
         self.memory_card.set_reading(
-            value_text=format_sample(mem.utilization_percent),
+            value_text=format_sample(sample),
             subtitle_text=subtitle,
-            status=mem.utilization_percent.status,
-            source=mem.utilization_percent.source,
-            details=mem.utilization_percent.details,
+            status=sample.status,
+            source=sample.source,
+            badge_text=badge_text,
+            badge_tone=badge_tone,
         )
 
     def _update_disk_io_card(self, snapshot: OverviewSnapshot) -> None:
@@ -629,21 +955,26 @@ class MainWindow(QMainWindow):
             read_val = float(read_s.value) if read_s.value is not None else None
             write_val = float(write_s.value) if write_s.value is not None else None
             value_text = (
-                f"R {format_rate_bytes_per_sec(read_val)} | "
-                f"W {format_rate_bytes_per_sec(write_val)}"
+                f"Read {format_rate_bytes_per_sec(read_val)}\n"
+                f"Write {format_rate_bytes_per_sec(write_val)}"
             )
-            subtitle = "Cumulative disk I/O counter delta"
-            detail = None
+            subtitle = "How fast data is being read from and written to your drives."
+            badge_text, badge_tone = "Normal", "ok"
         else:
             value_text = ""
-            subtitle = "Disk I/O rate"
-            detail = read_s.details or write_s.details
+            subtitle = _plain_unavailable_text(
+                pair_status,
+                "disk activity",
+                "Disk activity is starting up. It will appear in a moment.",
+            )
+            badge_text, badge_tone = None, None
         self.disk_io_card.set_reading(
             value_text=value_text,
             subtitle_text=subtitle,
             status=pair_status,
             source=read_s.source,
-            details=detail,
+            badge_text=badge_text,
+            badge_tone=badge_tone,
         )
 
     def _update_network_card(self, snapshot: OverviewSnapshot) -> None:
@@ -654,20 +985,26 @@ class MainWindow(QMainWindow):
             up_val = float(up_s.value) if up_s.value is not None else None
             down_val = float(down_s.value) if down_s.value is not None else None
             value_text = (
-                f"↑ {format_rate_bytes_per_sec(up_val)} | ↓ {format_rate_bytes_per_sec(down_val)}"
+                f"Upload {format_rate_bytes_per_sec(up_val)}\n"
+                f"Download {format_rate_bytes_per_sec(down_val)}"
             )
-            subtitle = "Aggregate NIC upload & download rate"
-            detail = None
+            subtitle = "How fast data is going out (upload) and coming in (download)."
+            badge_text, badge_tone = "Normal", "ok"
         else:
             value_text = ""
-            subtitle = "Network throughput"
-            detail = up_s.details or down_s.details
+            subtitle = _plain_unavailable_text(
+                pair_status,
+                "network activity",
+                "Network activity is starting up. It will appear in a moment.",
+            )
+            badge_text, badge_tone = None, None
         self.network_card.set_reading(
             value_text=value_text,
             subtitle_text=subtitle,
             status=pair_status,
             source=up_s.source,
-            details=detail,
+            badge_text=badge_text,
+            badge_tone=badge_tone,
         )
 
     @Slot(object)

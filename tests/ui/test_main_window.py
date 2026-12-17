@@ -6,6 +6,7 @@ from datetime import UTC, datetime
 
 import pytest
 from PySide6.QtCore import Qt
+from PySide6.QtWidgets import QLabel
 from pytestqt.qtbot import QtBot
 from tests.conftest import FakePsutilBackend
 
@@ -36,10 +37,16 @@ from sentinel_pc.services.collection_service import CollectionService, Collectio
 from sentinel_pc.ui.windows.main_window import MainWindow
 
 
-def _make_overview(valid: bool = True) -> OverviewSnapshot:
+def _make_overview(
+    valid: bool = True,
+    *,
+    cpu_pct: float = 33.5,
+    memory_pct: float = 50.0,
+    disk_used_pct: float = 50.0,
+) -> OverviewSnapshot:
     now = datetime(2026, 12, 17, 12, 0, 0, tzinfo=UTC)
     if valid:
-        cpu_util = MetricSample.valid("cpu.utilization_total", 33.5, "%", now, "psutil")
+        cpu_util = MetricSample.valid("cpu.utilization_total", cpu_pct, "%", now, "psutil")
         freq = MetricSample.valid("cpu.frequency_current", 2800.0, "MHz", now, "psutil")
         read_s = MetricSample.valid("disk.io.read_bytes_per_sec", 2048.0, "B/s", now, "psutil")
         write_s = MetricSample.valid("disk.io.write_bytes_per_sec", 4096.0, "B/s", now, "psutil")
@@ -76,23 +83,31 @@ def _make_overview(valid: bool = True) -> OverviewSnapshot:
         physical_cores=MetricSample.valid("cpu.physical_cores", 4, "count", now, "psutil"),
         timestamp_utc=now,
     )
+    mem_total = 16 * 1024**3
+    mem_used = int(mem_total * (memory_pct / 100.0))
     mem = MemorySnapshot(
-        total=MetricSample.valid("memory.total", 16 * 1024**3, "bytes", now, "psutil"),
-        available=MetricSample.valid("memory.available", 8 * 1024**3, "bytes", now, "psutil"),
-        used=MetricSample.valid("memory.used", 8 * 1024**3, "bytes", now, "psutil"),
+        total=MetricSample.valid("memory.total", mem_total, "bytes", now, "psutil"),
+        available=MetricSample.valid(
+            "memory.available", mem_total - mem_used, "bytes", now, "psutil"
+        ),
+        used=MetricSample.valid("memory.used", mem_used, "bytes", now, "psutil"),
         utilization_percent=MetricSample.valid(
-            "memory.utilization_percent", 50.0, "%", now, "psutil"
+            "memory.utilization_percent", memory_pct, "%", now, "psutil"
         ),
         timestamp_utc=now,
     )
+    disk_total = 500 * 1024**3
+    disk_used = int(disk_total * (disk_used_pct / 100.0))
     vol = DiskVolumeSnapshot(
         device="C:\\",
         mountpoint="C:\\",
         fstype="NTFS",
-        total=MetricSample.valid("disk.volume.total", 500 * 1024**3, "bytes", now, "psutil"),
-        used=MetricSample.valid("disk.volume.used", 250 * 1024**3, "bytes", now, "psutil"),
-        free=MetricSample.valid("disk.volume.free", 250 * 1024**3, "bytes", now, "psutil"),
-        used_percent=MetricSample.valid("disk.volume.used_percent", 50.0, "%", now, "psutil"),
+        total=MetricSample.valid("disk.volume.total", disk_total, "bytes", now, "psutil"),
+        used=MetricSample.valid("disk.volume.used", disk_used, "bytes", now, "psutil"),
+        free=MetricSample.valid("disk.volume.free", disk_total - disk_used, "bytes", now, "psutil"),
+        used_percent=MetricSample.valid(
+            "disk.volume.used_percent", disk_used_pct, "%", now, "psutil"
+        ),
     )
     disk = DiskSnapshot(
         volumes=(vol,),
@@ -157,6 +172,85 @@ def test_dashboard_renders_valid_and_unavailable_states_without_zero_fabrication
         assert win.memory_card.value_label.text() == "50.0%"
         assert "KiB/s" in win.disk_io_card.value_label.text()
         assert "KiB/s" in win.network_card.value_label.text()
+    finally:
+        service.stop()
+
+
+@pytest.mark.ui
+def test_dashboard_uses_plain_language_and_moves_advanced_controls_to_settings(
+    qtbot: QtBot,
+) -> None:
+    win, service = _create_window(qtbot)
+    try:
+        win.on_overview_snapshot(_make_overview(valid=True))
+        assert win.health_title_label.text() == "Everything looks normal"
+        assert "Read " in win.disk_io_card.value_label.text()
+        assert "Write " in win.disk_io_card.value_label.text()
+        assert "Upload " in win.network_card.value_label.text()
+        assert "Download " in win.network_card.value_label.text()
+        assert "cpu_percent" not in win.cpu_card.subtitle_label.text()
+        assert win.cpu_card.source_label.isHidden() is True
+        assert win.cpu_card.status_badge.text() == "Normal"
+
+        assert win.tabs.tabText(0) == "Dashboard"
+        assert win.tabs.tabText(1) == "Running Programs"
+        assert win.tabs.tabText(2) == "Settings && Help"
+        assert win.tabs.isAncestorOf(win.overview_combo) is True
+        assert win.tabs.isAncestorOf(win.process_combo) is True
+        assert win.tabs.isAncestorOf(win.low_overhead_checkbox) is True
+
+        volume_labels = [lbl.text() for lbl in win.disk_volumes_widget.findChildren(QLabel)]
+        assert any("Drive C:" in text for text in volume_labels)
+        assert any("free of" in text for text in volume_labels)
+        assert all("NTFS" not in text for text in volume_labels)
+    finally:
+        service.stop()
+
+
+@pytest.mark.ui
+def test_health_summary_warns_about_heavy_load_and_nearly_full_drive(qtbot: QtBot) -> None:
+    win, service = _create_window(qtbot)
+    try:
+        win.on_overview_snapshot(_make_overview(cpu_pct=95.0, memory_pct=50.0))
+        assert win.health_title_label.text() == "Your PC is working hard right now"
+        assert "processor is very busy" in win.health_detail_label.text()
+        assert win.cpu_card.status_badge.text() == "Very busy"
+
+        win.on_overview_snapshot(_make_overview(cpu_pct=10.0, memory_pct=50.0, disk_used_pct=95.0))
+        assert win.health_title_label.text() == "A drive is almost full"
+        assert "Drive C: is almost full" in win.health_detail_label.text()
+        volume_labels = [lbl.text() for lbl in win.disk_volumes_widget.findChildren(QLabel)]
+        assert any("Almost full" in text for text in volume_labels)
+    finally:
+        service.stop()
+
+
+@pytest.mark.ui
+def test_unavailable_readings_explain_plainly_without_technical_jargon(qtbot: QtBot) -> None:
+    win, service = _create_window(qtbot)
+    try:
+        win.on_overview_snapshot(_make_overview(valid=False))
+        assert win.cpu_card.value_label.text() == "Unavailable"
+        assert "starting" in win.cpu_card.subtitle_label.text().lower()
+        assert "psutil" not in win.cpu_card.subtitle_label.text()
+        assert win.disk_io_card.status_badge.text() == "Access needed"
+        assert "Windows did not allow access" in win.disk_io_card.subtitle_label.text()
+        assert win.health_title_label.text() == "Almost everything looks normal"
+    finally:
+        service.stop()
+
+
+@pytest.mark.ui
+def test_idle_process_setting_stays_in_sync_between_settings_and_table(qtbot: QtBot) -> None:
+    win, service = _create_window(qtbot)
+    try:
+        win.show_idle_setting_checkbox.setChecked(True)
+        assert win.process_table.show_idle_checkbox.isChecked() is True
+        assert win._settings.show_idle_process is True
+
+        win.process_table.show_idle_checkbox.setChecked(False)
+        assert win.show_idle_setting_checkbox.isChecked() is False
+        assert win._settings.show_idle_process is False
     finally:
         service.stop()
 

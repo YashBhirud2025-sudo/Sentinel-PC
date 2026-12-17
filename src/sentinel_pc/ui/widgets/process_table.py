@@ -29,10 +29,9 @@ from sentinel_pc.models.metrics import (
     ProcessListSnapshot,
     format_bytes,
     format_percent,
-    status_label,
 )
 
-_COLUMNS = ("PID", "Process Name", "CPU %", "Memory (RSS)", "Memory %")
+_COLUMNS = ("ID", "Program / Process", "CPU use", "Memory used", "Memory share")
 
 
 class ProcessTableModel(QAbstractTableModel):
@@ -111,12 +110,12 @@ class ProcessTableModel(QAbstractTableModel):
 
         if role == Qt.ItemDataRole.ToolTipRole:
             if entry.is_idle_process:
-                return "Windows System Idle Process (represents unused CPU capacity)."
+                return "Not a real program — it shows how much time your processor is idle."
             if entry.name_unavailable:
-                return "Protected Windows process whose image name is restricted to standard users."
+                return "Windows hides the name of this protected system program."
             if entry.cpu_percent is None:
-                return "CPU % is warming up for this process."
-            return f"{entry.name} (PID {entry.pid})"
+                return "Still measuring how much of the processor this program is using."
+            return f"{entry.name} (ID {entry.pid})"
 
         return None
 
@@ -242,18 +241,27 @@ class ProcessTableWidget(QWidget):
 
         self.search_input = QLineEdit()
         self.search_input.setObjectName("ProcessSearchInput")
-        self.search_input.setPlaceholderText("Search processes by name or PID...")
+        self.search_input.setPlaceholderText("Search programs by name or ID...")
         self.search_input.setClearButtonEnabled(True)
 
-        self.show_idle_checkbox = QCheckBox("Show System Idle Process")
+        # Kept for compatibility and exposed from Settings & Help under an
+        # "advanced" option instead of cluttering the main program list.
+        self.show_idle_checkbox = QCheckBox("Show the hidden Windows System Idle entry", self)
         self.show_idle_checkbox.setObjectName("ShowIdleCheckbox")
         self.show_idle_checkbox.setChecked(show_idle_default)
+        self.show_idle_checkbox.hide()
 
-        self.summary_label = QLabel("Loading processes...")
+        self.helper_label = QLabel(
+            "These are the programs and background services running on your PC. "
+            "Higher numbers mean a program is using more of your PC."
+        )
+        self.helper_label.setObjectName("ProcessHelperLabel")
+        self.helper_label.setWordWrap(True)
+
+        self.summary_label = QLabel("Loading programs...")
         self.summary_label.setObjectName("ProcessSummaryLabel")
 
         controls.addWidget(self.search_input, stretch=2)
-        controls.addWidget(self.show_idle_checkbox)
         controls.addStretch(1)
         controls.addWidget(self.summary_label)
 
@@ -288,6 +296,7 @@ class ProcessTableWidget(QWidget):
         self.show_idle_checkbox.toggled.connect(self._on_idle_toggled)
 
         layout.addLayout(controls)
+        layout.addWidget(self.helper_label)
         layout.addWidget(self.table_view, stretch=1)
 
         self._last_snapshot: ProcessListSnapshot | None = None
@@ -332,20 +341,24 @@ class ProcessTableWidget(QWidget):
 
     def _refresh_summary_label(self) -> None:
         if self._last_snapshot is None:
-            self.summary_label.setText("Loading processes...")
+            self.summary_label.setText("Loading programs...")
             return
         snap = self._last_snapshot
         if snap.status != MetricStatus.VALID:
-            state = status_label(snap.status)
-            detail = snap.details or "Process list unavailable"
-            self.summary_label.setText(f"{state}: {detail}")
+            if snap.status == MetricStatus.PERMISSION_DENIED:
+                message = "Windows did not allow reading the list of programs."
+            elif snap.status == MetricStatus.ERROR:
+                message = "Something went wrong while reading the list of programs."
+            else:
+                message = "The list of programs is not available right now."
+            self.summary_label.setText(message)
             return
 
         visible = self.proxy_model.rowCount()
         total_collected = len(snap.processes)
-        parts = [f"Showing {visible} of {total_collected} processes"]
+        parts = [f"Showing {visible} of {total_collected} programs"]
         if snap.skipped_access_denied > 0:
-            parts.append(f"Restricted: {snap.skipped_access_denied}")
+            parts.append(f"{snap.skipped_access_denied} protected by Windows")
         if snap.skipped_gone > 0:
-            parts.append(f"Exited: {snap.skipped_gone}")
-        self.summary_label.setText("  |  ".join(parts))
+            parts.append(f"{snap.skipped_gone} closed while checking")
+        self.summary_label.setText("  ·  ".join(parts))
